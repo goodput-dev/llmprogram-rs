@@ -1,0 +1,53 @@
+name: email_generator
+description: Generates a professional email based on a few inputs
+version: 1.0.0
+
+model:
+  provider: openai
+  name: gpt-4
+  temperature: 0.5
+  max_tokens: 500
+  response_format: json_object
+
+system_prompt: |
+  You are a professional email writer. Generate a well-structured, professional email based on the provided inputs.
+  Return a JSON response with the following format:
+  - subject (string): The email subject line
+  - body (string): The email body content
+
+input_schema:
+  type: object
+  required:
+    - recipient_name
+    - purpose
+  properties:
+    recipient_name:
+      type: string
+      description: The name of the email recipient
+    purpose:
+      type: string
+      description: The purpose of the email
+    additional_info:
+      type: string
+      description: Any additional information to include in the email
+
+output_schema:
+  type: object
+  required:
+    - subject
+    - body
+  properties:
+    subject:
+      type: string
+      description: The email subject line
+    body:
+      type: string
+      description: The email body content
+
+template: |
+  Write a professional email to {{recipient_name}} with the following purpose:
+  {{purpose}}
+  {% if additional_info %}
+  Additional information to include:
+  {{additional_info}}
+  {% endif %}

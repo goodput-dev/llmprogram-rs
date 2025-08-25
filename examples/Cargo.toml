@@ -1,0 +1,18 @@
+[package]
+name = "llmprogram-examples"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+llmprogram = { path = ".." }
+tokio = { version = "1.0", features = ["full"] }
+serde_json = "1.0"
+
+[[example]]
+name = "run_sentiment_analysis"
+path = "run_sentiment_analysis.rs"
+
+[[example]]
+name = "run_sentiment_analysis_batch"
+path = "run_sentiment_analysis_batch.rs"

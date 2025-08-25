@@ -1,0 +1,42 @@
+name: code_generator
+description: Generates Python code from a natural language description
+version: 1.0.0
+
+model:
+  provider: openai
+  name: gpt-4
+  temperature: 0.7
+  max_tokens: 1000
+  response_format: json_object
+
+system_prompt: |
+  You are an expert Python programmer. Your task is to generate Python code based on a natural language description.
+  Return a JSON response with the following format:
+  - code (string): The generated Python code
+  - explanation (string): A brief explanation of what the code does
+
+input_schema:
+  type: object
+  required:
+    - description
+  properties:
+    description:
+      type: string
+      description: A description of what the Python code should do
+
+output_schema:
+  type: object
+  required:
+    - code
+    - explanation
+  properties:
+    code:
+      type: string
+      description: The generated Python code
+    explanation:
+      type: string
+      description: A brief explanation of what the code does
+
+template: |
+  Generate Python code that does the following:
+  {{description}}
