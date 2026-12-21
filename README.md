@@ -1,5 +1,9 @@
 # LLM Program (Rust Implementation)
 
+[![crates.io](https://img.shields.io/crates/v/llmprogram)](https://crates.io/crates/llmprogram)
+[![docs.rs](https://docs.rs/llmprogram/badge.svg)](https://docs.rs/llmprogram)
+[![License](https://img.shields.io/github/license/goodput-dev/llmprogram-rs)](LICENSE)
+
 `llmprogram` is a Rust crate that provides a structured and powerful way to create and run programs that use Large Language Models (LLMs). It uses a YAML-based configuration to define the behavior of your LLM programs, making them easy to create, manage, and share.
 
 ## Features
@@ -367,3 +371,9 @@ MIT
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
+
+## Releasing
+
+1. Move the `## [Unreleased]` entries in `CHANGELOG.md` into a new `## [X.Y.Z] - YYYY-MM-DD` section and bump `version` in `Cargo.toml`.
+2. Merge to `main`, then tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The release workflow creates the GitHub Release with that changelog section as its notes (it fails if the section is missing). Publishing to crates.io is still done by hand with `cargo publish`.
