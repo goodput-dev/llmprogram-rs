@@ -26,26 +26,26 @@ serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
 
 # HTTP client for OpenAI API
-reqwest = { version = "0.11", features = ["json", "stream"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
 
 # Environment variables
 dotenv = "0.15"
 
 # Logging
 log = "0.4"
-env_logger = "0.10"
+env_logger = "0.11"
 
 # JSON Schema validation
-jsonschema = "0.17"
+jsonschema = "0.66"
 
 # Template engine (for Jinja2-like templates)
-tera = "0.11"
+tera = "2.4"
 
 # Redis client
-redis = { version = "0.23", features = ["tokio-comp"] }
+redis = { version = "1.8", features = ["tokio-comp"] }
 
 # SQLite database
-rusqlite = { version = "0.29", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # UUID generation
 uuid = { version = "1.0", features = ["v4"] }
