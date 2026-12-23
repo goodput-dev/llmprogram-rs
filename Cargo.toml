@@ -2,7 +2,7 @@
 name = "llmprogram"
 version = "0.1.0"
 edition = "2021"
-authors = ["Dipankar Sarkar <me@dipankar.name>"]
+authors = ["Dipankar Sarkar <25072+dipankar@users.noreply.github.com>"]
 description = "A Rust library that provides a structured and powerful way to create and run programs that use Large Language Models (LLMs). It uses a YAML-based configuration to define the behavior of your LLM programs, making them easy to create, manage, and share."
 license = "MIT"
 repository = "https://github.com/skelf-research/llmprogram-rs"
