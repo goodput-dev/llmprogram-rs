@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use tera::{Context, Tera};
-use jsonschema::JSONSchema;
 use reqwest::Client;
 use std::env;
 use redis::Client as RedisClient;
@@ -143,39 +142,33 @@ impl LLMProgram {
     }
 
     pub fn validate_input(&self, input: &Value) -> Result<(), Vec<String>> {
-        let schema = JSONSchema::compile(&self.config.input_schema)
+        let validator = jsonschema::validator_for(&self.config.input_schema)
             .map_err(|e| vec![format!("Schema compilation error: {:?}", e)])?;
-        
-        let result: Result<(), Vec<String>> = match schema.validate(input) {
-            Ok(_) => Ok(()),
-            Err(errors) => {
-                let error_messages: Vec<String> = errors
-                    .into_iter()
-                    .map(|e| format!("Validation error: {}", e))
-                    .collect();
-                Err(error_messages)
-            }
-        };
-        
-        result
+
+        let errors: Vec<String> = validator
+            .iter_errors(input)
+            .map(|error| format!("Validation error: {}", error))
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     pub fn validate_output(&self, output: &Value) -> Result<(), Vec<String>> {
-        let schema = JSONSchema::compile(&self.config.output_schema)
+        let validator = jsonschema::validator_for(&self.config.output_schema)
             .map_err(|e| vec![format!("Schema compilation error: {:?}", e)])?;
-        
-        let result: Result<(), Vec<String>> = match schema.validate(output) {
-            Ok(_) => Ok(()),
-            Err(errors) => {
-                let error_messages: Vec<String> = errors
-                    .into_iter()
-                    .map(|e| format!("Validation error: {}", e))
-                    .collect();
-                Err(error_messages)
-            }
-        };
-        
-        result
+
+        let errors: Vec<String> = validator
+            .iter_errors(output)
+            .map(|error| format!("Validation error: {}", error))
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     pub fn render_template(&self, context: &Context) -> Result<String> {
@@ -241,7 +234,7 @@ impl LLMProgram {
         // Create context for template rendering
         let mut context = Context::new();
         for (key, value) in inputs {
-            context.insert(key, &value);
+            context.insert(key.clone(), value);
         }
         
         // Render template
@@ -432,7 +425,7 @@ impl LLMProgram {
         // Create context for template rendering
         let mut context = Context::new();
         for (key, value) in inputs {
-            context.insert(key, &value);
+            context.insert(key.clone(), value);
         }
         
         // Render template
