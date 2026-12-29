@@ -47,10 +47,26 @@ fn default_version() -> String {
 pub struct DatabaseConfig {
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default = "default_database_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_log_prompts")]
+    pub log_prompts: bool,
+}
+
+fn default_database_enabled() -> bool {
+    true
+}
+
+fn default_log_prompts() -> bool {
+    true
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        DatabaseConfig { path: None }
+        DatabaseConfig {
+            path: None,
+            enabled: default_database_enabled(),
+            log_prompts: default_log_prompts(),
+        }
     }
 }

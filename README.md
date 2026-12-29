@@ -146,6 +146,7 @@ The behavior of each LLM program is defined in a YAML file. Here are the key sec
 - `input_schema`: A JSON schema that defines the expected input for the program. The program will validate the input against this schema before execution.
 - `output_schema`: A JSON schema that defines the expected output from the LLM. The program will validate the LLM's output against this schema.
 - `template`: A Tera template that is used to generate the prompt that is sent to the LLM. The template is rendered with the input variables.
+- `database`: Controls local SQLite persistence with `path`, `enabled`, and `log_prompts` (see [Data stored locally](#data-stored-locally)).
 
 ## Using with other OpenAI-compatible endpoints
 
@@ -179,14 +180,30 @@ let program = LLMProgram::new_with_options(
 
 ## Logging and Dataset Generation
 
-`llmprogram` automatically logs every execution of a program to a SQLite database. The database file is created in the same directory as the program YAML file, with a `.db` extension.
+### Data stored locally
 
-This logging feature is not just for debugging; it's also a powerful tool for creating high-quality datasets for fine-tuning your own LLMs. Each record in the log contains:
+Local persistence is enabled by default for backwards compatibility. Each logged execution is written to a SQLite database next to the program YAML file (for example, `program.yaml` creates `program.db`). Set an explicit path with `database.path`:
 
-- `function_input`: The input given to the program.
-- `function_output`: The output received from the LLM.
-- `llm_input`: The prompt sent to the LLM.
-- `llm_output`: The raw response from the LLM.
+```yaml
+database:
+  path: /var/lib/llmprogram/program.db
+  enabled: true
+  log_prompts: true
+```
+
+With `log_prompts: true`, the program database stores the execution id, timestamp, function input and output, rendered LLM prompt and raw LLM response, program version, response metadata, and execution time. SQLite files are not encrypted by `llmprogram`; protect them like any other data containing customer information.
+
+For privacy-sensitive deployments, set `database.enabled: false` or export `LLMPROGRAM_LOG=off`. In either case `LLMProgram` does not create the program database or the analytics database. To retain timing and metadata without persisting content, use:
+
+```yaml
+database:
+  enabled: true
+  log_prompts: false
+```
+
+Redacted rows keep the execution id, timestamp, program version, response metadata, and execution time. The function input, function output, LLM prompt, and LLM response columns are stored as SQL `NULL`; analytics input parameters are also blanked. Redacted rows are skipped by dataset export because they do not contain a usable prompt/response pair.
+
+`llmprogram_analytics.db` is opened lazily on the first logged execution that records analytics, not when an `LLMProgram` is constructed. The analytics database contains program/model names, token counts, execution times, cache-hit status, cost estimates, and (only when `log_prompts` is enabled) serialized input parameters. The `analytics` CLI command opens the path you explicitly provide.
 
 ### Generating a Dataset
 
