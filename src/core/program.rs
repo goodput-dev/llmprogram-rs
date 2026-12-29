@@ -56,6 +56,28 @@ struct Usage {
     total_tokens: u32,
 }
 
+/// Turn a non-success HTTP response into an error carrying the status and
+/// the provider's `error.message` when the body is JSON.
+async fn check_api_status(response: reqwest::Response) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+    if message.is_empty() {
+        anyhow::bail!("OpenAI API returned {}", status);
+    }
+    anyhow::bail!("OpenAI API returned {}: {}", status, message)
+}
+
 pub struct LLMProgram {
     pub program_path: String,
     pub config: ProgramConfig,
@@ -333,7 +355,9 @@ impl LLMProgram {
             .json(&request)
             .send()
             .await
-            .context("Failed to send request to OpenAI API")?
+            .context("Failed to send request to OpenAI API")?;
+        let response = check_api_status(response).await?;
+        let response = response
             .json::<ChatCompletionResponse>()
             .await
             .context("Failed to parse response from OpenAI API")?;
@@ -468,6 +492,7 @@ impl LLMProgram {
             .send()
             .await
             .context("Failed to send request to OpenAI API")?;
+        let response = check_api_status(response).await?;
         
         // Create a stream from the response
         let stream = response.bytes_stream()
@@ -522,5 +547,71 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn program_yaml() -> &'static str {
+        r#"name: demo
+description: demo program
+version: 1.0.0
+model:
+  provider: openai
+  name: gpt-4.1-mini
+  temperature: 0.0
+  max_tokens: 100
+  response_format: json_object
+system_prompt: "Answer in JSON."
+input_schema:
+  type: object
+  required: [text]
+  properties:
+    text: { type: string }
+output_schema:
+  type: object
+  required: [ok]
+  properties:
+    ok: { type: boolean }
+template: "Say {{text}}"
+"#
+    }
+
+    #[tokio::test]
+    async fn api_error_shows_status_and_provider_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("llmprogram_api_err_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let yaml = dir.join("prog.yaml");
+        std::fs::write(&yaml, program_yaml()).unwrap();
+        let program = LLMProgram::new_with_options(
+            yaml.to_str().unwrap(),
+            Some("bad".to_string()),
+            Some(format!("http://{}/v1/chat/completions", addr)),
+            false,
+            "",
+        )
+        .unwrap();
+        let mut inputs = HashMap::new();
+        inputs.insert("text".to_string(), Value::String("hi".to_string()));
+        let err = program.run(&inputs).await.unwrap_err().to_string();
+        assert!(err.contains("401"), "{err}");
+        assert!(err.contains("Incorrect API key provided"), "{err}");
     }
 }
