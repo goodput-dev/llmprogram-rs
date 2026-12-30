@@ -56,6 +56,16 @@ struct Usage {
     total_tokens: u32,
 }
 
+fn best_effort_observability<T>(operation: &str, result: Result<T>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("{} failed; continuing with the model result: {:#}", operation, error);
+            false
+        }
+    }
+}
+
 pub struct LLMProgram {
     pub program_path: String,
     pub config: ProgramConfig,
@@ -261,16 +271,19 @@ impl LLMProgram {
                 "cache_source": "redis"
             });
             
-            self.logger.log_execution(
-                &input_value,
-                &cached_result,
-                &user_prompt,
-                &serde_json::to_string(&cached_result)
-                    .context("Failed to serialize cached result")?,
-                &self.config.version,
-                &response_metadata,
-                execution_time,
-            ).context("Failed to log cached execution")?;
+            best_effort_observability(
+                "Failed to log cached execution",
+                self.logger.log_execution(
+                    &input_value,
+                    &cached_result,
+                    &user_prompt,
+                    &serde_json::to_string(&cached_result)
+                        .context("Failed to serialize cached result")?,
+                    &self.config.version,
+                    &response_metadata,
+                    execution_time,
+                ).context("Failed to log cached execution"),
+            );
             
             // Track analytics for cache hit
             let program_name = std::path::Path::new(&self.program_path)
@@ -278,26 +291,32 @@ impl LLMProgram {
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown");
                 
-            self.analytics_engine.track_llm_call(
-                program_name,
-                &self.config.model.name,
-                None,
-                None,
-                None,
-                execution_time_ms,
-                true,
-                "unknown",
-            ).context("Failed to track LLM call analytics")?;
+            best_effort_observability(
+                "Failed to track cache-hit LLM call analytics",
+                self.analytics_engine.track_llm_call(
+                    program_name,
+                    &self.config.model.name,
+                    None,
+                    None,
+                    None,
+                    execution_time_ms,
+                    true,
+                    "unknown",
+                ).context("Failed to track LLM call analytics"),
+            );
             
-            self.analytics_engine.track_program_usage(
-                program_name,
-                execution_time_ms,
-                true,
-                None,
-                "unknown",
-                &serde_json::to_string(&input_value)
-                    .context("Failed to serialize input params")?,
-            ).context("Failed to track program usage analytics")?;
+            best_effort_observability(
+                "Failed to track cache-hit program usage analytics",
+                self.analytics_engine.track_program_usage(
+                    program_name,
+                    execution_time_ms,
+                    true,
+                    None,
+                    "unknown",
+                    &serde_json::to_string(&input_value)
+                        .context("Failed to serialize input params")?,
+                ).context("Failed to track program usage analytics"),
+            );
             
             return Ok(cached_result);
         } else {
@@ -358,15 +377,18 @@ impl LLMProgram {
             "usage": response.usage
         });
         
-        self.logger.log_execution(
-            &input_value,
-            &response_json,
-            &user_prompt,
-            content,
-            &self.config.version,
-            &response_metadata,
-            execution_time,
-        ).context("Failed to log execution")?;
+        best_effort_observability(
+            "Failed to log execution",
+            self.logger.log_execution(
+                &input_value,
+                &response_json,
+                &user_prompt,
+                content,
+                &self.config.version,
+                &response_metadata,
+                execution_time,
+            ).context("Failed to log execution"),
+        );
         
         // Track analytics
         let program_name = std::path::Path::new(&self.program_path)
@@ -376,43 +398,52 @@ impl LLMProgram {
             
         if let Some(usage) = &response.usage {
             // Track LLM call and token usage
-            self.analytics_engine.track_llm_call(
-                program_name,
-                &self.config.model.name,
-                Some(usage.prompt_tokens),
-                Some(usage.completion_tokens),
-                Some(usage.total_tokens),
-                execution_time_ms,
-                false,
-                "unknown",
-            ).context("Failed to track LLM call analytics")?;
+            best_effort_observability(
+                "Failed to track LLM call analytics",
+                self.analytics_engine.track_llm_call(
+                    program_name,
+                    &self.config.model.name,
+                    Some(usage.prompt_tokens),
+                    Some(usage.completion_tokens),
+                    Some(usage.total_tokens),
+                    execution_time_ms,
+                    false,
+                    "unknown",
+                ).context("Failed to track LLM call analytics"),
+            );
             
             // Calculate cost estimate (simplified)
             // GPT-4 pricing as of 2023: $0.03/1K prompt tokens, $0.06/1K completion tokens
             let cost_estimate = (usage.prompt_tokens as f64 / 1000.0) * 0.03 +
                 (usage.completion_tokens as f64 / 1000.0) * 0.06;
             
-            self.analytics_engine.track_token_usage(
-                program_name,
-                &self.config.model.name,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                usage.total_tokens,
-                "unknown",
-                cost_estimate,
-            ).context("Failed to track token usage analytics")?;
+            best_effort_observability(
+                "Failed to track token usage analytics",
+                self.analytics_engine.track_token_usage(
+                    program_name,
+                    &self.config.model.name,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
+                    "unknown",
+                    cost_estimate,
+                ).context("Failed to track token usage analytics"),
+            );
         }
         
         // Track program usage
-        self.analytics_engine.track_program_usage(
-            program_name,
-            execution_time_ms,
-            true,
-            None,
-            "unknown",
-            &serde_json::to_string(&input_value)
-                .context("Failed to serialize input params")?,
-        ).context("Failed to track program usage analytics")?;
+        best_effort_observability(
+            "Failed to track program usage analytics",
+            self.analytics_engine.track_program_usage(
+                program_name,
+                execution_time_ms,
+                true,
+                None,
+                "unknown",
+                &serde_json::to_string(&input_value)
+                    .context("Failed to serialize input params")?,
+            ).context("Failed to track program usage analytics"),
+        );
         
         Ok(response_json)
     }
@@ -522,5 +553,19 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observability_failures_are_best_effort() {
+        assert!(best_effort_observability("successful operation", Ok(())));
+        assert!(!best_effort_observability(
+            "failed operation",
+            Err::<(), _>(anyhow::anyhow!("simulated write failure"))
+        ));
     }
 }
