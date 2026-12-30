@@ -59,6 +59,8 @@ struct Usage {
 pub struct LLMProgram {
     pub program_path: String,
     pub config: ProgramConfig,
+    input_schema: JSONSchema,
+    output_schema: JSONSchema,
     tera: Tera,
     client: Client,
     api_key: String,
@@ -82,6 +84,10 @@ impl LLMProgram {
         redis_url: &str,
     ) -> Result<Self> {
         let config = Self::load_config(program_path)?;
+        let input_schema = JSONSchema::compile(&config.input_schema)
+            .map_err(|e| anyhow::anyhow!("Failed to compile input_schema: {}", e))?;
+        let output_schema = JSONSchema::compile(&config.output_schema)
+            .map_err(|e| anyhow::anyhow!("Failed to compile output_schema: {}", e))?;
         let mut tera = Tera::default();
         // Pre-add the template to avoid adding it during rendering
         tera.add_raw_template("template", &config.template)
@@ -123,6 +129,8 @@ impl LLMProgram {
         Ok(LLMProgram {
             program_path: program_path.to_string(),
             config,
+            input_schema,
+            output_schema,
             tera,
             client: Client::new(),
             api_key,
@@ -143,10 +151,7 @@ impl LLMProgram {
     }
 
     pub fn validate_input(&self, input: &Value) -> Result<(), Vec<String>> {
-        let schema = JSONSchema::compile(&self.config.input_schema)
-            .map_err(|e| vec![format!("Schema compilation error: {:?}", e)])?;
-        
-        let result: Result<(), Vec<String>> = match schema.validate(input) {
+        let result: Result<(), Vec<String>> = match self.input_schema.validate(input) {
             Ok(_) => Ok(()),
             Err(errors) => {
                 let error_messages: Vec<String> = errors
@@ -161,10 +166,7 @@ impl LLMProgram {
     }
 
     pub fn validate_output(&self, output: &Value) -> Result<(), Vec<String>> {
-        let schema = JSONSchema::compile(&self.config.output_schema)
-            .map_err(|e| vec![format!("Schema compilation error: {:?}", e)])?;
-        
-        let result: Result<(), Vec<String>> = match schema.validate(output) {
+        let result: Result<(), Vec<String>> = match self.output_schema.validate(output) {
             Ok(_) => Ok(()),
             Err(errors) => {
                 let error_messages: Vec<String> = errors
@@ -522,5 +524,67 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn write_test_config(input_schema: Value, output_schema: Value) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "llmprogram-invalid-schema-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        let database_path = path.with_extension("db");
+        let config = json!({
+            "name": "invalid-schema-test",
+            "description": "Schema compilation test",
+            "model": {
+                "provider": "openai",
+                "name": "test-model"
+            },
+            "system_prompt": "Return JSON.",
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "template": "Hello",
+            "database": {"path": database_path}
+        });
+        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        path
+    }
+
+    fn load_error_for_config(path: &PathBuf) -> anyhow::Error {
+        let result = LLMProgram::new_with_options(
+            path.to_str().unwrap(),
+            None,
+            None,
+            false,
+            "redis://localhost:6379",
+        );
+        std::fs::remove_file(path).unwrap();
+
+        match result {
+            Ok(_) => panic!("expected schema compilation to fail"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn invalid_input_schema_is_rejected_at_load_time() {
+        let path = write_test_config(json!({"type": 12}), json!({"type": "object"}));
+        let error = load_error_for_config(&path);
+
+        assert!(error.to_string().contains("input_schema"));
+    }
+
+    #[test]
+    fn invalid_output_schema_is_rejected_at_load_time() {
+        let path = write_test_config(json!({"type": "object"}), json!({"type": 12}));
+        let error = load_error_for_config(&path);
+
+        assert!(error.to_string().contains("output_schema"));
     }
 }
