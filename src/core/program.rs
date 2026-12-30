@@ -511,7 +511,7 @@ impl LLMProgram {
         // Process inputs in parallel with a maximum of 4 concurrent requests
         let results: Vec<Result<Value>> = stream::iter(inputs_list)
             .map(|inputs| self.run(inputs))
-            .buffer_unordered(4)
+            .buffered(4)
             .collect()
             .await;
         
@@ -522,5 +522,25 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::stream::{self, StreamExt};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn buffered_batches_preserve_input_order() {
+        let results: Vec<usize> = stream::iter(0..4)
+            .map(|index| async move {
+                tokio::time::sleep(Duration::from_millis((4 - index) as u64 * 5)).await;
+                index
+            })
+            .buffered(4)
+            .collect()
+            .await;
+
+        assert_eq!(results, vec![0, 1, 2, 3]);
     }
 }
