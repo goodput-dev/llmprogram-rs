@@ -2,7 +2,8 @@ use crate::core::config::ProgramConfig;
 use crate::core::logger::SQLiteLogger;
 use crate::analytics::AnalyticsEngine;
 use serde_json::Value;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use tera::{Context, Tera};
 use jsonschema::JSONSchema;
@@ -54,6 +55,21 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+}
+
+#[derive(serde::Serialize)]
+struct CacheKeyMaterial<'a> {
+    program_name: &'a str,
+    program_version: &'a str,
+    endpoint: &'a str,
+    model_provider: &'a str,
+    model_name: &'a str,
+    temperature: f32,
+    max_tokens: u32,
+    response_format: &'a str,
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    inputs: BTreeMap<&'a str, &'a Value>,
 }
 
 pub struct LLMProgram {
@@ -184,13 +200,33 @@ impl LLMProgram {
         Ok(rendered)
     }
 
-    fn generate_cache_key(&self, user_prompt: &str, _inputs: &HashMap<String, Value>) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        
-        let mut hasher = DefaultHasher::new();
-        user_prompt.hash(&mut hasher);
-        format!("{:x}", hasher.finish())
+    fn generate_cache_key(
+        &self,
+        user_prompt: &str,
+        inputs: &HashMap<String, Value>,
+    ) -> Result<String> {
+        let canonical_inputs = inputs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<BTreeMap<_, _>>();
+        let material = CacheKeyMaterial {
+            program_name: &self.config.name,
+            program_version: &self.config.version,
+            endpoint: &self.base_url,
+            model_provider: &self.config.model.provider,
+            model_name: &self.config.model.name,
+            temperature: self.config.model.temperature,
+            max_tokens: self.config.model.max_tokens,
+            response_format: &self.config.model.response_format,
+            system_prompt: &self.config.system_prompt,
+            user_prompt,
+            inputs: canonical_inputs,
+        };
+        let serialized = serde_json::to_vec(&material)
+            .context("Failed to serialize cache key material")?;
+        let digest = Sha256::digest(serialized);
+
+        Ok(format!("llm_cache:{digest:x}"))
     }
 
     async fn get_from_cache(&self, cache_key: &str) -> Result<Option<Value>> {
@@ -248,7 +284,7 @@ impl LLMProgram {
         let user_prompt = self.render_template(&context)?;
         
         // Generate cache key
-        let cache_key = self.generate_cache_key(&user_prompt, inputs);
+        let cache_key = self.generate_cache_key(&user_prompt, inputs)?;
         
         // Try to get from cache first
         let cache_hit = if let Some(cached_result) = self.get_from_cache(&cache_key).await? {
@@ -522,5 +558,99 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{DatabaseConfig, ModelConfig};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn test_program() -> (LLMProgram, PathBuf) {
+        let mut tera = Tera::default();
+        tera.add_raw_template("template", "Hello {{ name }}").unwrap();
+        let logger_path = std::env::temp_dir().join(format!(
+            "llmprogram-cache-key-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let logger = SQLiteLogger::new(logger_path.to_str().unwrap()).unwrap();
+        let analytics_engine = AnalyticsEngine::new(":memory:").unwrap();
+        let config = ProgramConfig {
+            name: "cache-key-test".to_string(),
+            description: "Cache key test".to_string(),
+            version: "1.0.0".to_string(),
+            model: ModelConfig {
+                provider: "openai".to_string(),
+                name: "test-model".to_string(),
+                temperature: 0.2,
+                max_tokens: 128,
+                response_format: "json_object".to_string(),
+            },
+            system_prompt: "Return JSON.".to_string(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            template: "Hello {{ name }}".to_string(),
+            database: DatabaseConfig::default(),
+        };
+        let program = LLMProgram {
+            program_path: "cache-key-test.yaml".to_string(),
+            config,
+            tera,
+            client: Client::new(),
+            api_key: "test-key".to_string(),
+            base_url: "https://example.test/v1/chat/completions".to_string(),
+            redis_client: None,
+            enable_cache: false,
+            logger,
+            analytics_engine,
+        };
+        (program, logger_path)
+    }
+
+    #[test]
+    fn cache_keys_are_stable_canonical_and_namespaced() {
+        let (program, logger_path) = test_program();
+        let first_inputs = HashMap::from([
+            (String::from("name"), json!("Ada")),
+            (String::from("count"), json!(2)),
+        ]);
+        let second_inputs = HashMap::from([
+            (String::from("count"), json!(2)),
+            (String::from("name"), json!("Ada")),
+        ]);
+
+        let first = program
+            .generate_cache_key("Hello Ada", &first_inputs)
+            .unwrap();
+        let second = program
+            .generate_cache_key("Hello Ada", &second_inputs)
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert!(first.starts_with("llm_cache:"));
+        assert_eq!(first.len(), "llm_cache:".len() + 64);
+
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
+    }
+
+    #[test]
+    fn cache_keys_change_with_model_and_system_context() {
+        let (mut program, logger_path) = test_program();
+        let inputs = HashMap::from([(String::from("name"), json!("Ada"))]);
+        let original = program.generate_cache_key("Hello Ada", &inputs).unwrap();
+
+        program.config.model.name = "different-model".to_string();
+        let model_changed = program.generate_cache_key("Hello Ada", &inputs).unwrap();
+        assert_ne!(original, model_changed);
+
+        program.config.system_prompt = "Return XML.".to_string();
+        let prompt_changed = program.generate_cache_key("Hello Ada", &inputs).unwrap();
+        assert_ne!(model_changed, prompt_changed);
+
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
     }
 }

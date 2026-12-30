@@ -53,6 +53,9 @@ uuid = { version = "1.0", features = ["v4"] }
 # Error handling
 anyhow = "1.0"
 
+# Stable cache-key hashing
+sha2 = "0.10"
+
 # For streaming
 futures-util = "0.3"
 
