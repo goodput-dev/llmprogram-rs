@@ -149,13 +149,13 @@ The behavior of each LLM program is defined in a YAML file. Here are the key sec
 
 ## Using with other OpenAI-compatible endpoints
 
-You can use `llmprogram` with any OpenAI-compatible endpoint, such as [Ollama](https://ollama.ai/). To do this, you can pass the `api_key` and `base_url` to the `LLMProgram` constructor:
+You can use `llmprogram` with any OpenAI-compatible endpoint, such as [Ollama](https://ollama.ai/). Pass the API root (for example, `/v1`), and `llmprogram` appends `/chat/completions` for each request:
 
 ```rust
 let program = LLMProgram::new_with_options(
     "your_program.yaml",
     Some("your-api-key".to_string()),
-    Some("http://localhost:11434/v1".to_string()),  // example for Ollama
+    Some("http://localhost:11434/v1".to_string()),  // API root; /chat/completions is appended
     true,  // enable_cache
     "redis://localhost:6379"
 )?;
@@ -171,7 +171,7 @@ By default, caching is enabled. You can disable it or configure the Redis connec
 let program = LLMProgram::new_with_options(
     "your_program.yaml",
     None,  // api_key
-    None,  // base_url
+    None,  // base_url (defaults to https://api.openai.com/v1)
     false, // enable_cache
     "redis://localhost:6379"
 )?;

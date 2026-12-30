@@ -14,6 +14,21 @@ use std::time::Instant;
 use futures_util::StreamExt;
 use anyhow::{Result, Context as AnyhowContext};
 
+fn chat_completions_url(base_url: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(base_url)
+        .context("Failed to parse API base URL")?;
+    let path = url.path().trim_end_matches('/');
+    let endpoint_path = if path.ends_with("/chat/completions") {
+        path.to_string()
+    } else if path.is_empty() {
+        "/chat/completions".to_string()
+    } else {
+        format!("{path}/chat/completions")
+    };
+    url.set_path(&endpoint_path);
+    Ok(url.to_string())
+}
+
 // OpenAI API request/response structures
 #[derive(serde::Serialize)]
 struct ChatCompletionRequest {
@@ -74,6 +89,7 @@ impl LLMProgram {
         Self::new_with_options(program_path, None, None, true, "redis://localhost:6379")
     }
 
+    /// `base_url` is an OpenAI-compatible API root; `/chat/completions` is appended.
     pub fn new_with_options(
         program_path: &str,
         api_key: Option<String>,
@@ -92,9 +108,10 @@ impl LLMProgram {
             .or_else(|| env::var("OPENAI_API_KEY").ok())
             .unwrap_or_else(|| "YOUR_API_KEY_HERE".to_string());
         
-        // Set base URL from parameter, environment or default to OpenAI
-        let base_url = base_url
-            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
+        // Treat base_url as an API root and normalize the chat-completions endpoint once.
+        let base_url = chat_completions_url(
+            &base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+        )?;
         
         // Create Redis client if caching is enabled
         let redis_client = if enable_cache {
@@ -522,5 +539,34 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appends_chat_completions_to_api_roots() {
+        assert_eq!(
+            chat_completions_url("https://api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://localhost:11434/v1").unwrap(),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://localhost:11434/v1/").unwrap(),
+            "http://localhost:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn does_not_duplicate_an_existing_chat_completions_path() {
+        assert_eq!(
+            chat_completions_url("https://api.openai.com/v1/chat/completions").unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
     }
 }
