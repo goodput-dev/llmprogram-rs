@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Streaming responses now parse SSE frames, handle split chunks and `[DONE]`, and print content incrementally (#6).
+
 ## [0.1.0] - 2025-08-25
 
 ### Added

@@ -43,6 +43,34 @@ struct ChatCompletionResponse {
     usage: Option<Usage>,
 }
 
+#[derive(serde::Deserialize)]
+struct StreamingChatCompletionResponse {
+    choices: Option<Vec<StreamingChoice>>,
+    error: Option<ProviderErrorDetails>,
+}
+
+#[derive(serde::Deserialize)]
+struct StreamingChoice {
+    delta: Option<StreamingDelta>,
+}
+
+#[derive(serde::Deserialize)]
+struct StreamingDelta {
+    content: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderErrorDetails {
+    message: Option<String>,
+}
+
+#[derive(Debug)]
+enum SseEvent {
+    Content(Value),
+    Empty,
+    Done,
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Choice {
     message: ChatMessage,
@@ -54,6 +82,70 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+}
+
+fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<Result<SseEvent>> {
+    let lf_separator = buffer.windows(2).position(|window| window == b"\n\n");
+    let crlf_separator = buffer.windows(4).position(|window| window == b"\r\n\r\n");
+    let (separator, separator_len) = match (lf_separator, crlf_separator) {
+        (Some(lf), Some(crlf)) if crlf < lf => (crlf, 4),
+        (Some(lf), _) => (lf, 2),
+        (None, Some(crlf)) => (crlf, 4),
+        (None, None) => return None,
+    };
+    let event_bytes: Vec<u8> = buffer.drain(..separator + separator_len).collect();
+    let event = match String::from_utf8(event_bytes[..separator].to_vec()) {
+        Ok(event) => event,
+        Err(error) => return Some(Err(anyhow::anyhow!("Invalid UTF-8 in SSE event: {}", error))),
+    };
+    let data = event
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let data = data.trim();
+
+    if data.is_empty() {
+        return Some(Ok(SseEvent::Empty));
+    }
+    if data == "[DONE]" {
+        return Some(Ok(SseEvent::Done));
+    }
+
+    let chunk = match serde_json::from_str::<StreamingChatCompletionResponse>(data) {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            return Some(Err(anyhow::anyhow!(
+                "Failed to parse streaming SSE data: {}",
+                error
+            )))
+        }
+    };
+    if let Some(error) = chunk.error {
+        return Some(Err(anyhow::anyhow!(
+            "LLM API stream error: {}",
+            error
+                .message
+                .unwrap_or_else(|| "unknown streaming error".to_string())
+        )));
+    }
+
+    let content = chunk
+        .choices
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|choice| choice.delta)
+        .filter_map(|delta| delta.content)
+        .collect::<String>();
+    if content.is_empty() {
+        Some(Ok(SseEvent::Empty))
+    } else {
+        Some(Ok(SseEvent::Content(serde_json::json!({
+            "type": "content",
+            "data": content
+        }))))
+    }
 }
 
 pub struct LLMProgram {
@@ -469,35 +561,56 @@ impl LLMProgram {
             .await
             .context("Failed to send request to OpenAI API")?;
         
-        // Create a stream from the response
-        let stream = response.bytes_stream()
-            .map(|result| {
-                match result {
-                    Ok(bytes) => {
-                        // Try to parse as JSON
-                        match serde_json::from_slice::<ChatCompletionResponse>(&bytes) {
-                            Ok(response) => {
-                                if let Some(delta) = response.choices.first().and_then(|c| c.delta.as_ref()) {
-                                    Ok(serde_json::json!({
-                                        "type": "content",
-                                        "data": delta.content
-                                    }))
-                                } else {
-                                    Err(anyhow::anyhow!("Invalid response format"))
-                                }
+        // Decode OpenAI-compatible server-sent events incrementally. Network chunks
+        // may contain multiple events or only part of one event.
+        let stream = futures_util::stream::unfold(
+            (response.bytes_stream(), Vec::new(), false),
+            |(mut source, mut buffer, mut done)| async move {
+                loop {
+                    if let Some(event) = parse_next_sse_event(&mut buffer) {
+                        match event {
+                            Ok(SseEvent::Content(value)) => {
+                                return Some((Ok(value), (source, buffer, done)));
                             }
-                            Err(_) => {
-                                // If not valid JSON, return as raw content
-                                Ok(serde_json::json!({
-                                    "type": "raw",
-                                    "data": String::from_utf8_lossy(&bytes)
-                                }))
+                            Ok(SseEvent::Empty) => continue,
+                            Ok(SseEvent::Done) => {
+                                done = true;
+                                buffer.clear();
+                                continue;
+                            }
+                            Err(error) => {
+                                done = true;
+                                return Some((Err(error), (source, buffer, done)));
                             }
                         }
                     }
-                    Err(e) => Err(anyhow::anyhow!(e)),
+
+                    if done {
+                        return None;
+                    }
+
+                    match source.next().await {
+                        Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
+                        Some(Err(error)) => {
+                            done = true;
+                            return Some((
+                                Err(anyhow::anyhow!(
+                                    "Failed to read streaming response: {}",
+                                    error
+                                )),
+                                (source, buffer, done),
+                            ));
+                        }
+                        None => {
+                            done = true;
+                            if !buffer.is_empty() {
+                                buffer.extend_from_slice(b"\n\n");
+                            }
+                        }
+                    }
                 }
-            });
+            },
+        );
         
         Ok(stream)
     }
@@ -522,5 +635,181 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{DatabaseConfig, ModelConfig};
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_http_request(socket: &mut TcpStream) {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let bytes_read = socket.read(&mut buffer).await.unwrap();
+            if bytes_read == 0 {
+                return;
+            }
+            request.extend_from_slice(&buffer[..bytes_read]);
+
+            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let header_end = header_end + 4;
+            let content_length = String::from_utf8_lossy(&request[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + content_length {
+                return;
+            }
+        }
+    }
+
+    async fn spawn_sse_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        (address, server)
+    }
+
+    fn stream_test_program(base_url: String) -> (LLMProgram, PathBuf) {
+        let mut tera = Tera::default();
+        tera.add_raw_template("template", "Hello {{ name }}").unwrap();
+        let logger_path = std::env::temp_dir().join(format!(
+            "llmprogram-stream-sse-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let logger = SQLiteLogger::new(logger_path.to_str().unwrap()).unwrap();
+        let analytics_engine = AnalyticsEngine::new(":memory:").unwrap();
+        let config = ProgramConfig {
+            name: "stream-sse-test".to_string(),
+            description: "Streaming SSE test".to_string(),
+            version: "1.0.0".to_string(),
+            model: ModelConfig {
+                provider: "openai".to_string(),
+                name: "test-model".to_string(),
+                temperature: 0.0,
+                max_tokens: 32,
+                response_format: "json_object".to_string(),
+            },
+            system_prompt: "Return JSON.".to_string(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            template: "Hello {{ name }}".to_string(),
+            database: DatabaseConfig::default(),
+        };
+        let program = LLMProgram {
+            program_path: "stream-sse-test.yaml".to_string(),
+            config,
+            tera,
+            client: Client::new(),
+            api_key: "test-key".to_string(),
+            base_url,
+            redis_client: None,
+            enable_cache: false,
+            logger,
+            analytics_engine,
+        };
+        (program, logger_path)
+    }
+
+    #[test]
+    fn parses_split_and_coalesced_sse_events_until_done() {
+        let split_event = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let coalesced_events = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
+        let split_at = split_event.len() / 2;
+        let mut buffer = split_event[..split_at].to_vec();
+
+        assert!(parse_next_sse_event(&mut buffer).is_none());
+        buffer.extend_from_slice(&split_event[split_at..]);
+        buffer.extend_from_slice(coalesced_events);
+
+        let mut content = String::new();
+        let mut saw_done = false;
+        while let Some(event) = parse_next_sse_event(&mut buffer) {
+            match event.unwrap() {
+                SseEvent::Content(value) => {
+                    content.push_str(value["data"].as_str().unwrap());
+                }
+                SseEvent::Empty => {}
+                SseEvent::Done => saw_done = true,
+            }
+        }
+
+        assert_eq!(content, "Hello");
+        assert!(saw_done);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn streaming_error_event_is_returned_as_an_error() {
+        let mut buffer =
+            b"data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n\n".to_vec();
+
+        let error = parse_next_sse_event(&mut buffer).unwrap().unwrap_err();
+
+        assert_eq!(error.to_string(), "LLM API stream error: rate limit exceeded");
+    }
+
+    #[test]
+    fn parses_crlf_sse_delimiters() {
+        let mut buffer =
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n".to_vec();
+
+        let event = parse_next_sse_event(&mut buffer).unwrap().unwrap();
+        let SseEvent::Content(value) = event else {
+            panic!("expected a content event");
+        };
+        assert_eq!(value["data"], "ok");
+    }
+
+    #[tokio::test]
+    async fn stream_decodes_sse_response_from_loopback_server() {
+        let (address, server) = spawn_sse_server().await;
+        let (program, logger_path) =
+            stream_test_program(format!("http://{address}/v1/chat/completions"));
+        let inputs = HashMap::from([(String::from("name"), json!("Ada"))]);
+        let stream = program.stream(&inputs).await.unwrap();
+        futures_util::pin_mut!(stream);
+
+        let mut content = String::new();
+        while let Some(item) = stream.next().await {
+            let value = item.unwrap();
+            content.push_str(value["data"].as_str().unwrap());
+        }
+
+        assert_eq!(content, "Hello");
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
+        server.await.unwrap();
     }
 }

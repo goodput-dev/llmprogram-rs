@@ -193,13 +193,16 @@ async fn run_program(
             let inputs_map: HashMap<String, Value> = inputs_map.into_iter().collect();
             
             if stream {
-                println!("Streaming response:");
-                let mut stream = program.stream(&inputs_map).await?;
+                use std::io::Write;
+                eprintln!("Streaming response:");
+                let stream = program.stream(&inputs_map).await?;
+                futures_util::pin_mut!(stream);
                 while let Some(result) = stream.next().await {
                     match result {
                         Ok(chunk) => {
-                            if let Some(data) = chunk.get("data") {
-                                println!("{}", data);
+                            if let Some(data) = chunk.get("data").and_then(Value::as_str) {
+                                print!("{}", data);
+                                std::io::stdout().flush()?;
                             }
                         }
                         Err(e) => {
@@ -208,6 +211,7 @@ async fn run_program(
                         }
                     }
                 }
+                println!();
             } else {
                 let result = program.run(&inputs_map).await?;
                 
