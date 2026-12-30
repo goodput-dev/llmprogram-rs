@@ -56,6 +56,32 @@ struct Usage {
     total_tokens: u32,
 }
 
+#[derive(serde::Deserialize)]
+struct ProviderErrorEnvelope {
+    error: Option<ProviderErrorDetails>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderErrorDetails {
+    message: Option<String>,
+}
+
+fn provider_api_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = serde_json::from_str::<ProviderErrorEnvelope>(body)
+        .ok()
+        .and_then(|response| response.error)
+        .and_then(|error| error.message)
+        .filter(|message| !message.trim().is_empty())
+        .or_else(|| {
+            let body = body.trim();
+            (!body.is_empty()).then(|| body.to_string())
+        })
+        .unwrap_or_else(|| "request failed without an error message".to_string());
+    let reason = status.canonical_reason().unwrap_or("Unknown Status");
+
+    anyhow::anyhow!("LLM API returned {} {}: {}", status.as_u16(), reason, message)
+}
+
 pub struct LLMProgram {
     pub program_path: String,
     pub config: ProgramConfig,
@@ -333,7 +359,18 @@ impl LLMProgram {
             .json(&request)
             .send()
             .await
-            .context("Failed to send request to OpenAI API")?
+            .context("Failed to send request to OpenAI API")?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .context("Failed to read error response from OpenAI API")?;
+            return Err(provider_api_error(status, &body));
+        }
+
+        let response = response
             .json::<ChatCompletionResponse>()
             .await
             .context("Failed to parse response from OpenAI API")?;
@@ -468,6 +505,15 @@ impl LLMProgram {
             .send()
             .await
             .context("Failed to send request to OpenAI API")?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .context("Failed to read error response from OpenAI API")?;
+            return Err(provider_api_error(status, &body));
+        }
         
         // Create a stream from the response
         let stream = response.bytes_stream()
@@ -522,5 +568,165 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{DatabaseConfig, ModelConfig};
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_error_server(
+        status_line: &str,
+        body: &str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status_line = status_line.to_string();
+        let body = body.to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let bytes_read = socket.read(&mut buffer).await.unwrap();
+                if bytes_read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..bytes_read]);
+
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let header_end = header_end + 4;
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= header_end + content_length {
+                    break;
+                }
+            }
+
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        (address, server)
+    }
+
+    fn test_program(base_url: String) -> (LLMProgram, PathBuf) {
+        let mut tera = Tera::default();
+        tera.add_raw_template("template", "Hello {{ name }}").unwrap();
+
+        let logger_path = std::env::temp_dir().join(format!(
+            "llmprogram-api-error-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let logger = SQLiteLogger::new(logger_path.to_str().unwrap()).unwrap();
+        let analytics_engine = AnalyticsEngine::new(":memory:").unwrap();
+        let config = ProgramConfig {
+            name: "api-error-test".to_string(),
+            description: "API error handling test".to_string(),
+            version: "1.0.0".to_string(),
+            model: ModelConfig {
+                provider: "openai".to_string(),
+                name: "test-model".to_string(),
+                temperature: 0.0,
+                max_tokens: 32,
+                response_format: "json_object".to_string(),
+            },
+            system_prompt: "Return JSON.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {"name": {"type": "string"}}
+            }),
+            output_schema: json!({"type": "object"}),
+            template: "Hello {{ name }}".to_string(),
+            database: DatabaseConfig::default(),
+        };
+
+        let program = LLMProgram {
+            program_path: "api-error-test.yaml".to_string(),
+            config,
+            tera,
+            client: Client::new(),
+            api_key: "test-key".to_string(),
+            base_url,
+            redis_client: None,
+            enable_cache: false,
+            logger,
+            analytics_engine,
+        };
+
+        (program, logger_path)
+    }
+
+    fn test_inputs() -> HashMap<String, Value> {
+        HashMap::from([(String::from("name"), json!("Ada"))])
+    }
+
+    #[tokio::test]
+    async fn run_reports_provider_http_status_and_message() {
+        let (address, server) = spawn_error_server(
+            "401 Unauthorized",
+            r#"{"error":{"message":"Incorrect API key provided"}}"#,
+        )
+        .await;
+        let (program, logger_path) =
+            test_program(format!("http://{address}/v1/chat/completions"));
+
+        let error = program.run(&test_inputs()).await.unwrap_err();
+        let error_message = error.to_string();
+        assert!(error_message.contains("401"), "unexpected error: {error_message}");
+        assert!(
+            error_message.contains("Incorrect API key provided"),
+            "unexpected error: {error_message}"
+        );
+
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_reports_provider_http_status_and_message() {
+        let (address, server) = spawn_error_server(
+            "429 Too Many Requests",
+            r#"{"error":{"message":"Rate limit exceeded"}}"#,
+        )
+        .await;
+        let (program, logger_path) =
+            test_program(format!("http://{address}/v1/chat/completions"));
+
+        let error = match program.stream(&test_inputs()).await {
+            Ok(_) => panic!("expected the provider error to be returned"),
+            Err(error) => error,
+        };
+        let error_message = error.to_string();
+        assert!(error_message.contains("429"), "unexpected error: {error_message}");
+        assert!(
+            error_message.contains("Rate limit exceeded"),
+            "unexpected error: {error_message}"
+        );
+
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
+        server.await.unwrap();
     }
 }
