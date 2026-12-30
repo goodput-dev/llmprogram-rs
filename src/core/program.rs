@@ -56,6 +56,14 @@ struct Usage {
     total_tokens: u32,
 }
 
+fn extract_response_content(response: &ChatCompletionResponse) -> Result<&str> {
+    response
+        .choices
+        .first()
+        .map(|choice| choice.message.content.as_str())
+        .ok_or_else(|| anyhow::anyhow!("model returned no choices"))
+}
+
 pub struct LLMProgram {
     pub program_path: String,
     pub config: ProgramConfig,
@@ -339,7 +347,7 @@ impl LLMProgram {
             .context("Failed to parse response from OpenAI API")?;
         
         // Parse response content as JSON
-        let content = &response.choices[0].message.content;
+        let content = extract_response_content(&response)?;
         let response_json: Value = serde_json::from_str(content)
             .context("Failed to parse response content as JSON")?;
         
@@ -522,5 +530,23 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_choices_return_a_descriptive_error() {
+        let response: ChatCompletionResponse = serde_json::from_value(json!({
+            "choices": []
+        }))
+        .unwrap();
+
+        let error = extract_response_content(&response).unwrap_err();
+
+        assert_eq!(error.to_string(), "model returned no choices");
     }
 }
