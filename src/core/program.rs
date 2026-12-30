@@ -61,7 +61,7 @@ pub struct LLMProgram {
     pub config: ProgramConfig,
     tera: Tera,
     client: Client,
-    api_key: String,
+    api_key: Option<String>,
     base_url: String,
     redis_client: Option<RedisClient>,
     enable_cache: bool,
@@ -90,7 +90,7 @@ impl LLMProgram {
         // Get API key from parameter, environment or default
         let api_key = api_key
             .or_else(|| env::var("OPENAI_API_KEY").ok())
-            .unwrap_or_else(|| "YOUR_API_KEY_HERE".to_string());
+            .filter(|key| !key.trim().is_empty());
         
         // Set base URL from parameter, environment or default to OpenAI
         let base_url = base_url
@@ -326,14 +326,25 @@ impl LLMProgram {
         };
         
         // Make API call
-        let response = self.client
+        let mut http_request = self.client
             .post(&self.base_url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
-            .json(&request)
+            .json(&request);
+        if let Some(api_key) = &self.api_key {
+            http_request = http_request.header("Authorization", format!("Bearer {}", api_key));
+        }
+        let response = http_request
             .send()
             .await
-            .context("Failed to send request to OpenAI API")?
+            .context("Failed to send request to OpenAI API")?;
+
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && self.api_key.is_none() {
+            return Err(anyhow::anyhow!(
+                "no API key set: pass api_key or set OPENAI_API_KEY"
+            ));
+        }
+
+        let response = response
             .json::<ChatCompletionResponse>()
             .await
             .context("Failed to parse response from OpenAI API")?;
@@ -460,14 +471,23 @@ impl LLMProgram {
         };
         
         // Make streaming API call
-        let response = self.client
+        let mut http_request = self.client
             .post(&self.base_url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
-            .json(&request)
+            .json(&request);
+        if let Some(api_key) = &self.api_key {
+            http_request = http_request.header("Authorization", format!("Bearer {}", api_key));
+        }
+        let response = http_request
             .send()
             .await
             .context("Failed to send request to OpenAI API")?;
+
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && self.api_key.is_none() {
+            return Err(anyhow::anyhow!(
+                "no API key set: pass api_key or set OPENAI_API_KEY"
+            ));
+        }
         
         // Create a stream from the response
         let stream = response.bytes_stream()
@@ -522,5 +542,128 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{DatabaseConfig, ModelConfig};
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_request(socket: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let bytes_read = socket.read(&mut buffer).await.unwrap();
+            if bytes_read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..bytes_read]);
+
+            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let header_end = header_end + 4;
+            let content_length = String::from_utf8_lossy(&request[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + content_length {
+                break;
+            }
+        }
+        request
+    }
+
+    async fn spawn_unauthorized_server() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let body = r#"{"error":{"message":"Unauthorized"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            request
+        });
+        (address, server)
+    }
+
+    fn test_program(base_url: String) -> (LLMProgram, PathBuf) {
+        let mut tera = Tera::default();
+        tera.add_raw_template("template", "Hello {{ name }}").unwrap();
+        let logger_path = std::env::temp_dir().join(format!(
+            "llmprogram-missing-key-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let logger = SQLiteLogger::new(logger_path.to_str().unwrap()).unwrap();
+        let analytics_engine = AnalyticsEngine::new(":memory:").unwrap();
+        let config = ProgramConfig {
+            name: "missing-key-test".to_string(),
+            description: "Missing API key test".to_string(),
+            version: "1.0.0".to_string(),
+            model: ModelConfig {
+                provider: "openai".to_string(),
+                name: "test-model".to_string(),
+                temperature: 0.0,
+                max_tokens: 32,
+                response_format: "json_object".to_string(),
+            },
+            system_prompt: "Return JSON.".to_string(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            template: "Hello {{ name }}".to_string(),
+            database: DatabaseConfig::default(),
+        };
+
+        let program = LLMProgram {
+            program_path: "missing-key-test.yaml".to_string(),
+            config,
+            tera,
+            client: Client::new(),
+            api_key: None,
+            base_url,
+            redis_client: None,
+            enable_cache: false,
+            logger,
+            analytics_engine,
+        };
+        (program, logger_path)
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_omits_header_and_explains_unauthorized() {
+        let (address, server) = spawn_unauthorized_server().await;
+        let (program, logger_path) =
+            test_program(format!("http://{address}/v1/chat/completions"));
+        let inputs = HashMap::from([(String::from("name"), json!("Ada"))]);
+
+        let error = program.run(&inputs).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no API key set: pass api_key or set OPENAI_API_KEY"
+        );
+
+        let request = server.await.unwrap();
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(!request.lines().any(|line| line.starts_with("authorization:")));
+
+        drop(program);
+        std::fs::remove_file(logger_path).unwrap();
     }
 }

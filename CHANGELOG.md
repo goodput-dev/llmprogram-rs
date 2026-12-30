@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Without an API key, no placeholder key is sent and a 401 explains that no key is set (#19).
+
 ## [0.1.0] - 2025-08-25
 
 ### Added
