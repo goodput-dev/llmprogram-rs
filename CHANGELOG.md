@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `llmprogram run` accepts `--no-cache`, `--redis-url`, `--base-url`, and `--api-key` options (#5).
+
 ## [0.1.0] - 2025-08-25
 
 ### Added

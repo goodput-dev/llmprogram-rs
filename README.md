@@ -110,6 +110,11 @@ cargo install llmprogram
     
     # Saving output to a file
     llmprogram run sentiment_analysis.yaml --inputs examples/sentiment_inputs.json --output result.json
+
+    # Run without Redis, or target another OpenAI-compatible API
+    llmprogram run sentiment_analysis.yaml --inputs examples/sentiment_inputs.json --no-cache
+    llmprogram run sentiment_analysis.yaml --inputs examples/sentiment_inputs.json \
+        --base-url http://localhost:11434/v1 --api-key your-api-key
     ```
 
 ### Programmatic Usage
@@ -238,6 +243,10 @@ llmprogram run program.yaml --inputs inputs.json --output result.json
 - `--input-json`: JSON string of inputs.
 - `--output`, `-o`: Path to output file (default: stdout).
 - `--stream`, `-s`: Stream the response.
+- `--no-cache`: Disable Redis caching for this invocation.
+- `--redis-url`: Redis URL used when caching is enabled (default: `redis://localhost:6379`).
+- `--base-url`: OpenAI-compatible API root.
+- `--api-key`: API key; falls back to `OPENAI_API_KEY` when omitted.
 
 ### `generate-yaml`
 

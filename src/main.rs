@@ -33,6 +33,22 @@ enum Commands {
         /// Stream the response
         #[clap(short, long)]
         stream: bool,
+
+        /// Disable Redis caching for this invocation
+        #[clap(long)]
+        no_cache: bool,
+
+        /// Redis URL used when caching is enabled
+        #[clap(long, default_value = "redis://localhost:6379")]
+        redis_url: String,
+
+        /// OpenAI-compatible API root (defaults to the provider default)
+        #[clap(long)]
+        base_url: Option<String>,
+
+        /// API key (falls back to OPENAI_API_KEY when omitted)
+        #[clap(long)]
+        api_key: Option<String>,
     },
     
     /// Generate an LLM program YAML file based on description
@@ -82,6 +98,13 @@ enum Commands {
     },
 }
 
+struct RunOptions<'a> {
+    no_cache: bool,
+    redis_url: &'a str,
+    base_url: Option<&'a str>,
+    api_key: Option<&'a str>,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -92,9 +115,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inputs, 
             input_json, 
             output, 
-            stream 
+            stream,
+            no_cache,
+            redis_url,
+            base_url,
+            api_key,
         } => {
-            run_program(program_path, inputs, input_json, output, *stream).await?;
+            run_program(
+                program_path,
+                inputs,
+                input_json,
+                output,
+                *stream,
+                RunOptions {
+                    no_cache: *no_cache,
+                    redis_url,
+                    base_url: base_url.as_deref(),
+                    api_key: api_key.as_deref(),
+                },
+            )
+            .await?;
         },
         Commands::GenerateYaml { 
             description, 
@@ -135,6 +175,7 @@ async fn run_program(
     input_json: &Option<String>,
     output_file: &Option<String>,
     stream: bool,
+    options: RunOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Load inputs
     let inputs_value = if let Some(json_str) = input_json {
@@ -157,10 +198,10 @@ async fn run_program(
     // Create and run program with mock server URL
     let program = LLMProgram::new_with_options(
         program_path,
-        None, // Use default API key
-        None, // Use default base URL
-        true, // Enable cache
-        "redis://localhost:6379",
+        options.api_key.map(str::to_string),
+        options.base_url.map(str::to_string),
+        !options.no_cache,
+        options.redis_url,
     )?;
     
     match inputs_value {
@@ -310,4 +351,42 @@ fn generate_dataset_command(
 ) -> Result<(), Box<dyn std::error::Error>> {
     llmprogram::dataset_generator::generate_dataset(database_path, output_path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_command_parses_provider_and_cache_options() {
+        let cli = Cli::try_parse_from([
+            "llmprogram",
+            "run",
+            "program.yaml",
+            "--no-cache",
+            "--redis-url",
+            "redis://cache.example:6380",
+            "--base-url",
+            "http://localhost:11434/v1",
+            "--api-key",
+            "test-key",
+        ])
+        .unwrap();
+
+        let Commands::Run {
+            no_cache,
+            redis_url,
+            base_url,
+            api_key,
+            ..
+        } = cli.command
+        else {
+            panic!("expected run command");
+        };
+
+        assert!(no_cache);
+        assert_eq!(redis_url, "redis://cache.example:6380");
+        assert_eq!(base_url.as_deref(), Some("http://localhost:11434/v1"));
+        assert_eq!(api_key.as_deref(), Some("test-key"));
+    }
 }
