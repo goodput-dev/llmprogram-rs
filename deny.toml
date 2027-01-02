@@ -1,0 +1,38 @@
+# Dependency policy for cargo-deny.
+# Keep this file intentionally explicit: adding a dependency from a private
+# registry or a git repository should require a conscious review.
+
+[advisories]
+# A known RustSec advisory or yanked crate fails the check. Direct unmaintained
+# dependencies fail too; transitive unmaintained crates remain visible without
+# blocking this first audit until their direct parent can be upgraded.
+unmaintained = "workspace"
+ignore = []
+
+[bans]
+# Duplicate versions are useful upgrade signals, but are not a release blocker
+# until they are reviewed in a focused dependency change.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[licenses]
+# The project is MIT-licensed. These permissive/transitive licenses are
+# compatible with distributing an MIT application and its dependencies.
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[sources]
+# Dependencies must come from crates.io; git dependencies and alternate
+# registries require an explicit policy change before they can enter the graph.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
