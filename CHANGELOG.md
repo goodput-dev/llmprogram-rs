@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An empty `choices` array returns an error instead of panicking (#16).
+
 ## [0.1.0] - 2025-08-25
 
 ### Added

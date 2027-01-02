@@ -49,6 +49,17 @@ struct Choice {
     delta: Option<ChatMessage>,
 }
 
+/// The content of the first choice, or an error when the response has
+/// no choices (some OpenAI-compatible servers return an empty list when
+/// the content is filtered).
+fn first_choice_content(response: &ChatCompletionResponse) -> anyhow::Result<&str> {
+    response
+        .choices
+        .first()
+        .map(|choice| choice.message.content.as_str())
+        .ok_or_else(|| anyhow::anyhow!("model returned no choices"))
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Usage {
     prompt_tokens: u32,
@@ -339,7 +350,7 @@ impl LLMProgram {
             .context("Failed to parse response from OpenAI API")?;
         
         // Parse response content as JSON
-        let content = &response.choices[0].message.content;
+        let content = first_choice_content(&response)?;
         let response_json: Value = serde_json::from_str(content)
             .context("Failed to parse response content as JSON")?;
         
@@ -522,5 +533,29 @@ impl LLMProgram {
         }
         
         Ok(final_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_choices_is_an_error_not_a_panic() {
+        let response: ChatCompletionResponse = serde_json::from_str(r#"{"choices": []}"#).unwrap();
+        let err = first_choice_content(&response).unwrap_err();
+        assert!(
+            err.to_string().contains("model returned no choices"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn first_choice_content_returns_the_message() {
+        let response: ChatCompletionResponse = serde_json::from_str(
+            r#"{"choices": [{"message": {"role": "assistant", "content": "hi"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(first_choice_content(&response).unwrap(), "hi");
     }
 }
